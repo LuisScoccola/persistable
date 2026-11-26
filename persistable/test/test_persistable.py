@@ -1,15 +1,155 @@
 # Authors: Luis Scoccola
 # License: 3-clause BSD
 
+from fractions import Fraction
+import subprocess
+import sys
 import unittest
+import warnings
 from persistable import Persistable, FilteredGraph
 from persistable.persistable import _HierarchicalClustering, _MetricSpace
 from persistable.signed_betti_numbers import signed_betti
-from scipy.spatial import distance_matrix
 from scipy.spatial.distance import cdist
 from sklearn import datasets
 from sklearn.datasets import make_blobs
 import numpy as np
+import pytest
+
+
+def test_core_import_does_not_load_dash():
+    subprocess.run(
+        [sys.executable, "-c", "import sys; import persistable; assert 'dash' not in sys.modules"],
+        check=True,
+    )
+
+
+def test_wildcard_import_with_interactive_dependencies():
+    pytest.importorskip("dash")
+    namespace = {}
+    exec("from persistable import *", namespace)
+    from persistable import PersistableInteractive
+
+    assert namespace["Persistable"] is Persistable
+    assert namespace["FilteredGraph"] is FilteredGraph
+    assert namespace["PersistableInteractive"] is PersistableInteractive
+
+
+def test_wildcard_import_without_dash():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys\n"
+            "sys.modules['dash'] = None\n"
+            "from persistable import *\n"
+            "assert Persistable and FilteredGraph\n"
+            "assert 'PersistableInteractive' not in globals()",
+        ],
+        check=True,
+    )
+
+
+def test_euclidean_subsample_clusters_without_warnings():
+    points = np.arange(64, dtype=float).reshape(-1, 1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        model = Persistable(points, subsample=32, n_jobs=1)
+        labels = model.cluster(1, [0, 0], [130, 0])
+    np.testing.assert_array_equal(labels, np.zeros(len(points), dtype=int))
+
+
+def test_double_kernel_conversion_does_not_discard_complex_endpoints():
+    points = np.array([[-3.7], [-2.5], [-2.3], [2.1], [3.3], [3.8]])
+    model = Persistable(points)
+    with pytest.raises(ValueError):
+        model.cluster(2, [0.0, np.complex128(0.25)], [8.0, 0.0])
+
+
+def test_longdouble_cluster_segments():
+    points = np.array([[-3.7], [-2.5], [-2.3], [2.1], [3.3], [3.8]])
+    for metric, data in (("minkowski", points), ("precomputed", np.abs(points - points.T))):
+        for subsample in (None, 2):
+            model = Persistable(data, metric=metric, subsample=subsample, n_jobs=1)
+            segments = [([0, 0.23], [8.9, 0.23]), ([0, 0.23], [8.9, 0])]
+            if subsample is None:
+                segments.append(([2.1, 0.81], [2.1, 0]))
+            for start, end in segments:
+                labels = model.cluster(2, np.array(start, dtype=np.longdouble),
+                                       np.array(end, dtype=np.longdouble))
+                np.testing.assert_array_equal(labels, model.cluster(2, start, end))
+                if subsample is None:
+                    assert sorted(np.bincount(labels)) == [3, 3]
+                    assert len(set(labels[:3])) == len(set(labels[3:])) == 1
+
+
+@pytest.mark.skipif(
+    np.finfo(np.longdouble).nmant <= np.finfo(float).nmant,
+    reason="requires more mantissa bits than double precision",
+)
+def test_horizontal_density_cut_preserves_longdouble_endpoint():
+    points = np.array([[0.0], [10.0], [20.0]])
+    model = Persistable(points, measure=[1, 2, 1])
+    exact = np.longdouble(0.25)
+    above = np.nextafter(exact, np.longdouble(1))
+
+    np.testing.assert_array_equal(model.cluster(3, [0, exact], [1, exact]), [0, 1, 2])
+    with pytest.warns(UserWarning, match="n_clusters is larger than the number of gaps"):
+        np.testing.assert_array_equal(model.cluster(3, [0, above], [1, above]), [-1, 0, -1])
+
+
+@pytest.mark.skipif(
+    np.finfo(np.longdouble).nmant <= np.finfo(float).nmant,
+    reason="requires more mantissa bits than double precision",
+)
+def test_vertical_radius_cut_accepts_edgeless_hierarchy():
+    points = np.array([[0.0], [1.0], [4.0]])
+    distances = np.abs(points - points.T)
+    model = Persistable(distances, metric="precomputed")
+    below = np.nextafter(np.longdouble(1), np.longdouble(0))
+
+    np.testing.assert_array_equal(model.cluster(2, [1, 1], [1, 0]), [0, 0, 1])
+    with pytest.warns(UserWarning, match="gap selected is too small"):
+        labels = model.cluster(2, [below, 1], [below, 0])
+    assert labels.shape == (3,)
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32])
+def test_regular_grid_preserves_double_precision_between_narrow_bounds(dtype):
+    model = Persistable(np.array([[0.0], [1.0], [4.0]]))
+    min_scale = np.nextafter(dtype(1), dtype(0))
+    narrow = model._hilbert_function(min_scale, dtype(4), dtype(1), dtype(0), 3)
+    wide = model._hilbert_function(float(min_scale), 4.0, 1.0, 0.0, 3)
+
+    for actual, expected in zip(narrow, wide):
+        np.testing.assert_array_equal(actual, expected, strict=True)
+
+
+def test_subsample_accepts_one_weight_per_point_with_singleton_axes():
+    points = np.array([[-3.7], [-2.5], [-2.3], [2.1], [3.3], [3.8]])
+    weights = np.arange(1, 7)
+    for metric, data in (("minkowski", points), ("precomputed", np.abs(points - points.T))):
+        model = Persistable(data, metric=metric, subsample=2, measure=weights, n_jobs=1)
+        for shaped_weights in (weights[:, None], weights[:, None, None]):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", DeprecationWarning)
+                shaped_model = Persistable(data, metric=metric, subsample=2,
+                                           measure=shaped_weights, n_jobs=1)
+            np.testing.assert_allclose(shaped_model._mpspace._measure, model._mpspace._measure)
+            np.testing.assert_array_equal(shaped_model.cluster(2, [0, 0.23], [8.9, 0]),
+                                          model.cluster(2, [0, 0.23], [8.9, 0]))
+
+
+def test_fraction_grid_and_vineyard_coordinates_match_doubles():
+    points = np.array([[-3.7], [-2.5], [-2.3], [2.1], [3.3], [3.8]])
+    model = Persistable(points, n_jobs=1)
+    rank = model._rank_invariant(0, 8.9, Fraction(19, 20), 0, 3)[2]
+    np.testing.assert_array_equal(rank, model._rank_invariant(0, 8.9, 0.95, 0, 3)[2])
+    first = ([0, 0.23], [8.9, 0])
+    second = ([0, Fraction(43, 100)], [9, 0])
+    vineyard = model._linear_vineyard(first, second, 3)
+    reference = model._linear_vineyard(first, ([0, 0.43], [9, 0]), 3)
+    for diagram, expected in zip(vineyard._persistence_diagrams, reference._persistence_diagrams, strict=True):
+        np.testing.assert_allclose(diagram, expected)
 
 
 class TestDegreeRipsBifiltration(unittest.TestCase):
@@ -32,7 +172,7 @@ class TestDegreeRipsBifiltration(unittest.TestCase):
 
         p = Persistable(X, n_neighbors="all")
         bf = p._bifiltration
-        s0 = np.infty
+        s0 = np.inf
         k0 = 1
         bf._core_distance(np.arange(n), s0, k0)
 
@@ -53,19 +193,19 @@ class TestDegreeRipsBifiltration(unittest.TestCase):
         res = np.array([1 / 2, 1 / 2, 1 / 2, 1 / 2])
         np.testing.assert_almost_equal(bf._core_distance(np.arange(n), s0, k0), res)
 
-        s0 = np.infty
+        s0 = np.inf
         k0 = 1
         res = np.array([3, 2, np.sqrt(5), 3])
         np.testing.assert_almost_equal(bf._core_distance(np.arange(n), s0, k0), res)
 
-        s0 = np.infty
+        s0 = np.inf
         k0 = 0.5
         res = np.array([1, 1, 1, 2])
         np.testing.assert_almost_equal(bf._core_distance(np.arange(n), s0, k0), res)
 
         p = Persistable(X, measure=np.array([0.25, 0.25, 0.25, 0.25]))
         bf = p._bifiltration
-        s0 = np.infty
+        s0 = np.inf
         k0 = 0.3
         res = np.array([1, 1, 1, 2])
         np.testing.assert_almost_equal(bf._core_distance(np.arange(n), s0, k0), res)
@@ -78,7 +218,7 @@ class TestDegreeRipsBifiltration(unittest.TestCase):
                 p1 = Persistable(self._X, measure=w, p=p)
                 bf1 = p1._bifiltration
                 p2 = Persistable(
-                    distance_matrix(self._X, self._X, p=p),
+                    cdist(self._X, self._X, metric="minkowski", p=p),
                     metric="precomputed",
                     measure=w,
                 )
@@ -130,7 +270,7 @@ class TestDegreeRipsBifiltration(unittest.TestCase):
                 bf1 = p1._bifiltration
                 # will use dense MST
                 p2 = Persistable(
-                    distance_matrix(self._X, self._X, p=p),
+                    cdist(self._X, self._X, metric="minkowski", p=p),
                     metric="precomputed",
                     measure=w,
                 )
@@ -258,7 +398,7 @@ class TestDegreeRipsBifiltration(unittest.TestCase):
 
         np.testing.assert_almost_equal(res, hc._merges_heights)
 
-        dist_mat = distance_matrix(X, X)
+        dist_mat = cdist(X, X)
         p = Persistable(dist_mat, debug=True, metric="precomputed")
         bf = p._bifiltration
         hc = bf._lambda_linkage_vertical(1, 1, 0)
@@ -347,7 +487,7 @@ class TestMetricSpace(unittest.TestCase):
     X = make_blobs(
         n_samples=1000, n_features=2, centers=3, random_state=6, cluster_std=1.5
     )[0]
-    dm = distance_matrix(X, X, p=2)
+    dm = cdist(X, X)
     ms = _MetricSpace(dm, "precomputed")
     Y, reps = ms.close_subsample(100, seed=0)
 

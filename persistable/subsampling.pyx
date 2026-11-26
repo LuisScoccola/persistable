@@ -9,7 +9,7 @@ cimport numpy as np
 
 from libc.float cimport DBL_MAX
 
-from borrowed.dist_metrics cimport DistanceMetric
+from .borrowed.dist_metrics cimport DistanceMetric
 
 
 cpdef close_subsample_distance_matrix(

@@ -67,8 +67,8 @@ from libc.math cimport fabs, pow
 
 from sklearn.neighbors import KDTree, BallTree
 
-import dist_metrics as dist_metrics
-cimport dist_metrics as dist_metrics
+from . import dist_metrics
+from . cimport dist_metrics
 
 from joblib import Parallel, delayed
 
@@ -250,10 +250,10 @@ cdef class KDTreeBoruvkaAlgorithm (object):
     cdef np.ndarray candidate_distance_arr
 
     ####
-    cdef const np.int_t[:, ::1] nn
+    cdef const np.intp_t[:, ::1] nn
     ####
 
-    def __init__(self, tree, core_distance, const np.int_t[:, ::1] nn, metric='euclidean', approx_min_span_tree=False, **kwargs):
+    def __init__(self, tree, core_distance, const np.intp_t[:, ::1] nn, metric='euclidean', approx_min_span_tree=False, **kwargs):
 
         self.tree = tree
         self._data = np.array(self.tree.data)
@@ -791,9 +791,9 @@ cdef class BallTreeBoruvkaAlgorithm (object):
     cdef np.ndarray candidate_neighbor_arr
     cdef np.ndarray candidate_distance_arr
 
-    cdef const np.int_t[:, ::1] nn
+    cdef const np.intp_t[:, ::1] nn
 
-    def __init__(self, tree, core_distance, const np.int_t[:,::1] nn, metric='euclidean', approx_min_span_tree=False,
+    def __init__(self, tree, core_distance, const np.intp_t[:,::1] nn, metric='euclidean', approx_min_span_tree=False,
                  **kwargs):
 
         self.tree = tree

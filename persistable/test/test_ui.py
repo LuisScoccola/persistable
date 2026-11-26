@@ -1,4 +1,3 @@
-from distutils.log import debug
 from playwright.sync_api import expect, Page
 import re
 import time
@@ -6,6 +5,9 @@ from sklearn.datasets import make_blobs
 import persistable
 import pytest
 import numpy as np
+
+
+pytest.importorskip("dash")
 
 
 @pytest.fixture(autouse=True)
