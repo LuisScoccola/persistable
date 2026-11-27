@@ -1,6 +1,10 @@
 # Authors: Luis Scoccola and Alexander Rolle
 # License: 3-clause BSD
 
+from decimal import Decimal
+from numbers import Rational, Real
+from operator import index
+
 from ._vineyard import Vineyard
 from .borrowed._hdbscan_boruvka import (
     KDTreeBoruvkaAlgorithm,
@@ -74,6 +78,44 @@ def parallel_computation(function, inputs, n_jobs, debug=False, threading=False)
             )
 
 
+def _positive_index(value):
+    if isinstance(value, (bool, np.bool_)):
+        return None
+    try:
+        integer = index(value)
+    except TypeError:
+        return None
+    return integer if integer > 0 else None
+
+
+def _is_positive_integer(value):
+    return _positive_index(value) is not None
+
+
+def _is_finite_real(weight):
+    if isinstance(weight, Decimal):
+        return weight.is_finite()
+    if isinstance(weight, (Rational, np.bool_)):
+        return True
+    return isinstance(weight, Real) and np.isfinite(weight)
+
+
+def _validate_flattening_parameters(n_clusters, flattening_mode):
+    if isinstance(n_clusters, np.ndarray) and n_clusters.ndim == 0 and n_clusters.dtype.kind == "O":
+        n_clusters = n_clusters.item()
+    if n_clusters is True:
+        count = 1
+    elif isinstance(n_clusters, np.bool_) and n_clusters:
+        count = n_clusters
+    else:
+        count = _positive_index(n_clusters)
+    if count is None:
+        raise ValueError("n_clusters must be a positive integer.")
+    if flattening_mode not in ("conservative", "exhaustive"):
+        raise ValueError("flattening_mode must be 'conservative' or 'exhaustive'.")
+    return count
+
+
 class Persistable:
     """Density-based clustering on finite metric spaces.
     
@@ -85,7 +127,10 @@ class Persistable:
         between the points in X. It can be a metric in ``KDTree.valid_metrics``
         or ``BallTree.valid_metrics`` (which can be found by
         ``from sklearn.neighbors import KDTree, BallTree``) or ``"precomputed"``
-        if X is a distance matrix.
+        if X is a distance matrix. Vertical cuts compare distances in their input precision.
+        Mirrored distances may differ by at most ``1e-15 + 1e-12 * min(a, b)``,
+        where ``a`` and ``b`` are the two distances. Persistable replaces such
+        pairs with their mean.
 
     measure: None or ndarray(n_samples), default is None
         A numpy vector of length (samples) of non-negative numbers, which is
@@ -94,17 +139,17 @@ class Persistable:
         If the measure does not sum to 1, it is normalized.
 
     subsample: None or int, optional, default is None
-        Number of datapoints to subsample. The subsample is taken to have a measure
-        that approximates the original measure on the full dataset as best as possible,
-        in the Prokhorov sense. If metric is ``minkowski`` and the dimensionality is
-        not too big, computing the sample takes time O( log(size_subsample) * size_data ),
-        otherwise it takes time O( size_subsample * size_data ).
+        Positive number of datapoints to subsample. Requests at least as large as
+        the dataset leave it unchanged. The Minkowski grid subsample may differ
+        from the requested size. If there are fewer distinct rows than requested,
+        grid subsampling keeps one representative per distinct row.
+        The subsample approximates the full dataset's measure in the Prokhorov sense.
 
     n_neighbors: int or string, optional, default is "auto"
         Number of neighbors for each point in X used to initialize
         datastructures used for clustering. If set to ``"all"`` it will use
-        the number of points in the dataset, if set to ``"auto"`` it will find
-        a reasonable default.
+        the number of points in the dataset. ``"auto"`` chooses a neighbor count
+        for point coordinates. Precomputed distances always use the full matrix.
 
     debug: bool, optional, default is False
         Whether to print debug messages.
@@ -138,29 +183,66 @@ class Persistable:
     ):
         self._subsample = None
 
+        if metric == "precomputed":
+            X = np.asarray(X)
+
+        if subsample is not None:
+            subsample = _positive_index(subsample)
+            if subsample is None:
+                raise ValueError("subsample must be either None or a positive integer.")
+
         # if no measure was passed, assume normalized counting measure
+        if X.shape[0] == 0:
+            raise ValueError("X must contain at least one point.")
         if measure is None:
             measure = np.full(X.shape[0], 1.0 / X.shape[0])
         else:
-            measure = np.array(measure)
-            assert np.all(measure >= 0)
-            # rescale so that total measure is 1
-            measure = measure / np.sum(measure)
+            error = "measure must contain one finite nonnegative real weight per point and have positive total weight."
+            measure = np.asarray(measure)
+            if subsample is not None and measure.shape[:1] == X.shape[:1] and measure.size == X.shape[0]:
+                measure = measure.ravel()
+            if measure.shape != (X.shape[0],):
+                raise ValueError(error)
+            if measure.dtype.kind == "O":
+                finite = all(_is_finite_real(weight) for weight in measure)
+            else:
+                finite = measure.dtype.kind in "buif" and np.all(np.isfinite(measure))
+            if not finite or np.any(measure < 0) or not np.any(measure > 0):
+                raise ValueError(error)
+            if measure.dtype.kind == "O":
+                measure = np.array([
+                    int(weight) if isinstance(weight, (np.integer, np.bool_)) else weight
+                    for weight in measure
+                ], dtype=object)
+                with np.errstate(over="ignore"):
+                    try:
+                        total = measure.sum()
+                    except (ArithmeticError, TypeError):
+                        total = np.inf
+                if not _is_finite_real(total):
+                    measure = (measure / np.max(measure)).astype(np.double)
+                    total = measure.sum()
+            elif measure.dtype.kind in "ui":
+                total = measure.sum()
+                if int(measure.max()) > np.iinfo(total.dtype).max // measure.size:
+                    total = sum(map(int, measure))
+                    measure = measure.astype(np.double)
+                    total = float(total)
+            else:
+                with np.errstate(over="ignore"):
+                    total = measure.sum()
+                    if not np.isfinite(total):
+                        measure = measure.astype(np.result_type(measure.dtype, np.double), copy=False)
+                        total = measure.sum()
+                        if not np.isfinite(total):
+                            measure = measure / np.max(measure)
+                            total = measure.sum()
+            measure = measure / total
 
-        if subsample is not None:
-            if type(subsample) != int:
-                raise ValueError("subsample must be either None or an integer.")
+        if subsample is not None and subsample < X.shape[0]:
             ms = _MetricSpace(
                 X, metric, threading=threading, debug=debug, n_jobs=n_jobs, **kwargs
             )
-            if subsample >= X.shape[0]:
-                subsample = int(X.shape[0] / 4)
-                warnings.warn(
-                    "subsample is greater than or equal to number of datapoints, using "
-                    + str(subsample)
-                    + " instead."
-                )
-            self._subsample = subsample
 
             subsample_euclidean = metric == "minkowski"
 
@@ -178,12 +260,8 @@ class Persistable:
 
             # compute measure for subsample
             new_measure = np.zeros(self._subsample)
-            if (
-                measure.ndim > 1
-                and measure.shape[0] == len(self._subsample_representatives)
-                and measure.size == measure.shape[0]
-            ):
-                measure = measure.ravel()
+            if measure.dtype.kind == "O" and any(isinstance(weight, Decimal) for weight in measure):
+                measure = measure.astype(np.double)
             for i, _ in enumerate(self._subsample_representatives):
                 new_measure[self._subsample_representatives[i]] += measure[i]
             measure = new_measure
@@ -194,20 +272,19 @@ class Persistable:
 
         # if no n_neighbors for fitting mpspace was passed, compute a reasonable one
         if n_neighbors == "auto":
-            if X.shape[0] < 100:
+            if metric == "precomputed" or X.shape[0] < 100:
                 n_neighbors = X.shape[0]
             else:
                 n_neighbors = min(int(np.log10(X.shape[0])) * 100, X.shape[0])
         elif n_neighbors == "all":
             n_neighbors = X.shape[0]
-        elif type(n_neighbors) == int and n_neighbors >= 1:
-            n_neighbors = min(n_neighbors, X.shape[0])
         else:
-            raise ValueError(
-                "n_neighbors must be either auto, all, or a positive integer."
-            )
-        # keep max_k (normalized n_neighbors)
-        self._maxk = n_neighbors / X.shape[0]
+            n_neighbors = _positive_index(n_neighbors)
+            if n_neighbors is None:
+                raise ValueError(
+                    "n_neighbors must be either auto, all, or a positive integer."
+                )
+            n_neighbors = min(n_neighbors, X.shape[0])
         self._dataset_is_large = X.shape[0] > _MANY_POINTS
 
         # construct the filtration
@@ -240,20 +317,18 @@ class Persistable:
 
         n_clusters: int
             Integer determining how many clusters the final clustering
-            must have. Note that the final clustering can have fewer clusters
-            if the selected parameters do not allow for so many clusters.
+            must have. If the cutoff splits bars of equal persistence, all
+            bars at that persistence are excluded. The final clustering can
+            have fewer clusters if the selected parameters do not allow that count.
 
         start: (float, float)
-            Two-element list, tuple, or numpy array representing a point on
-            the positive plane determining the start of the segment in the
+            Two-element list, tuple, or numpy array representing the start of the segment in the
             two-parameter hierarchical clustering used to do persistence-based
             clustering.
 
         end: (float, float)
-            Two-element list, tuple, or numpy array representing a point on
-            the positive plane determining the end of the segment in the
-            two-parameter hierarchical clustering used to do persistence-based
-            clustering.
+            Two-element list, tuple, or numpy array representing the end of the
+            segment. The scale may be positive infinity for a horizontal segment.
 
         flattening_mode: string, optional, default is "conservative"
             If "exhaustive", flatten the hierarchical clustering using the approach
@@ -277,13 +352,41 @@ class Persistable:
 
         """
 
-        start, end = np.array(start), np.array(end)
-        if start.shape != (2,) or end.shape != (2,):
-            raise ValueError("start and end must both be points on the plane.")
-        if n_clusters < 1:
-            raise ValueError("n_clusters must be greater than 0.")
+        points = tuple(
+            point if isinstance(point, np.ndarray) else np.asarray(point, dtype=object)
+            for point in (start, end)
+        )
+        if any(
+            np.iscomplexobj(point) or (
+                point.dtype.kind == "O"
+                and any(isinstance(value, (complex, np.complexfloating)) for value in point.flat)
+            )
+            for point in points
+        ):
+            raise ValueError("start and end must be real points on the plane.")
+        segment_error = (
+            "start and end must be finite points on the plane. "
+            "Only a horizontal segment can end at positive infinite scale."
+        )
+        if any(point.shape != (2,) for point in points):
+            raise ValueError(segment_error)
+        start, end = (
+            tuple(
+                np.nan if value is None else value if isinstance(value, (Real, Decimal))
+                else float(value)
+                for value in point
+            )
+            for point in points
+        )
+        if (
+            not all(_is_finite_real(value) for value in (start[0], start[1], end[1]))
+            or (not _is_finite_real(end[0]) and end[0] != np.inf)
+            or (end[0] == np.inf and start[1] != end[1])
+        ):
+            raise ValueError(segment_error)
+        count = _validate_flattening_parameters(n_clusters, flattening_mode)
         hc = self._bifiltration.lambda_linkage(start, end)
-        threshold = hc._compute_threshold(n_clusters)
+        threshold = hc._compute_threshold(count)
         cl = hc.persistence_based_flattening(
             threshold,
             flattening_mode=flattening_mode,
@@ -371,8 +474,8 @@ class _DegreeRipsBifiltration:
             for p in point_index:
                 i_indices_and_finished_at_last_index.append(
                     lazy_intersection(
-                        kernel_estimate[p],
-                        nn_distance[p],
+                        np.asarray(kernel_estimate[p], dtype=np.double),
+                        np.asarray(nn_distance[p], dtype=np.double),
                         s_intercept,
                         k_intercept,
                     )
@@ -401,40 +504,19 @@ class _DegreeRipsBifiltration:
                 )
 
             def op(p, i):
-                return np.where(
-                    k_to_s(kernel_estimate[p, i - 1]) <= nn_distance[p, i],
-                    k_to_s(kernel_estimate[p, i - 1]),
-                    nn_distance[p, i],
-                )
+                densities = kernel_estimate[p, i - 1]
+                if densities.dtype.kind == "O" and any(isinstance(value, Decimal) for value in densities):
+                    densities = densities.astype(np.double)
+                scales = k_to_s(densities)
+                return np.where(scales <= nn_distance[p, i], scales, nn_distance[p, i])
 
             return np.where(i_indices == 0, 0, op(point_index, i_indices))
         else:
-            i_indices = []
-            for p in point_index:
-                idx = np.searchsorted(kernel_estimate[p], k_intercept, side="left")
-                if idx == nn_distance[p].shape[0]:
-                    idx -= 1
-                i_indices.append(idx)
-            i_indices = np.array(i_indices)
-            # TODO: properly check and warn of not enough n_neighbors or
-            # explicitly ensure that the following does not happen:
-            # if self._n_neighbors < self._size:
-            #    out_of_range = np.where(
-            #        (
-            #            i_indices
-            #            >= np.apply_along_axis(len, -1, self._nn_indices[point_index])
-            #        )
-            #        & (
-            #            np.apply_along_axis(len, -1, self._nn_indices[point_index])
-            #            < self._size
-            #        ),
-            #        True,
-            #        False,
-            #    )
-            #    if np.any(out_of_range):
-            #        warnings.warn(
-            #            "Don't have enough neighbors to properly compute core scale."
-            #        )
+            last_index = nn_distance.shape[1] - 1
+            i_indices = [
+                min(np.searchsorted(kernel_estimate[p], k_intercept, side="left"), last_index)
+                for p in point_index
+            ]
             return nn_distance[(point_index, i_indices)]
 
     def find_end(self, tolerance=1e-4):
@@ -448,37 +530,35 @@ class _DegreeRipsBifiltration:
         def pers_diag(k):
             return self.lambda_linkage([0, k], [np.inf, k]).persistence_diagram()
 
+        def plot_radius(pd):
+            radius = np.max(pd[np.isfinite(pd[:, 1]), 1], initial=0)
+            return radius if radius > 0 else self.connection_radius()
+
         lower_bound = 0
         upper_bound = maxk
 
-        i = 0
         while True:
             current_k = (lower_bound + upper_bound) / 2
-            i += 1
 
             pd = pers_diag(current_k)
-            pd = np.array(pd)
-            if pd.shape[0] == 0:
-                raise Exception(
-                    "Empty persistence diagram found when trying to find end of bifiltration."
-                )
             # persistence diagram has more than one class
-            elif pd.shape[0] > 1:
+            if pd.shape[0] > 1:
                 lower_bound = current_k
                 if np.abs(current_k - maxk) < _TOL:
                     pd = pers_diag(lower_bound)
-                    return [np.max(pd[pd[:, 1] != np.inf][:, 1]), current_k]
+                    return [plot_radius(pd), current_k]
             # persistence diagram has exactly one class
             else:
                 upper_bound = current_k
 
             if np.abs(lower_bound - upper_bound) < tolerance:
                 pd = pers_diag(lower_bound)
-                return [np.max(pd[pd[:, 1] != np.inf][:, 1]), current_k]
+                return [plot_radius(pd), current_k]
 
     def connection_radius(self, percentiles=1):
         hc = self.lambda_linkage([0, 0], [np.inf, 0])
-        return np.quantile(hc.merges_heights(), percentiles)
+        heights = hc.merges_heights()
+        return np.quantile(heights, percentiles) if heights.size else 0
 
     def _lambda_linkage_vertical(self, s_intercept, k_start, k_end):
         if k_end > k_start:
@@ -490,6 +570,12 @@ class _DegreeRipsBifiltration:
         )
         # clip
         k_births = np.maximum(k_end, np.minimum(k_start, k_births))
+        if k_births.dtype.kind == "O" and any(isinstance(value, Decimal) for value in k_births):
+            k_births = k_births.astype(np.double)
+        if isinstance(k_start, Decimal):
+            k_start = float(k_start)
+        if isinstance(k_end, Decimal):
+            k_end = float(k_end)
         # make it covariant
         k_births = k_start - k_births
 
@@ -544,6 +630,15 @@ class _DegreeRipsBifiltration:
             k_end = end[1]
             return self._lambda_linkage_vertical(s_intercept, k_start, k_end)
         else:
+            horizontal = start[1] == end[1]
+            start, end = (
+                tuple(
+                    float(value) if isinstance(value, Decimal) and (i == 0 or not horizontal)
+                    else value
+                    for i, value in enumerate(point)
+                )
+                for point in (start, end)
+            )
             return self._lambda_linkage_skew(start, end)
 
     def lambda_linkage_vineyard(self, startends, reduced=False, tol=_TOL, n_jobs=1):
@@ -691,28 +786,33 @@ class _DegreeRipsBifiltration:
         ri = ri[:-1, :, :, :][:, :-1, :, :][:, :, :-1, :][:, :, :, :-1]
         return ri
 
-    def rank_invariant_on_regular_grid(
-        self, min_s, max_s, max_k, min_k, granularity, reduced=False, n_jobs=1
-    ):
-        if min_k >= max_k:
+    def _regular_grid(self, min_s, max_s, max_k, min_k, granularity):
+        max_fitted_density = self._mpspace.max_fitted_density()
+        if min_k >= max_k and not min_k == max_k == max_fitted_density == 0:
             raise ValueError("min_k must be smaller than max_k.")
         if min_s >= max_s:
             raise ValueError("min_s must be smaller than max_s.")
-        if max_k > self._mpspace.max_fitted_density():
-            max_k = min(max_k, self._mpspace.max_fitted_density())
+        if max_k > max_fitted_density:
+            max_k = max_fitted_density
             warnings.warn(
                 "Not enough neighbors to compute chosen max density threshold, using "
                 + str(max_k)
                 + " instead. If needed, re-initialize the Persistable instance with a larger n_neighbors."
             )
+        ss = _grid_linspace(min_s, max_s, granularity)
+        if max_k == max_fitted_density == 0 and min_k >= 0:
+            return ss, np.array([0.0])
         if min_k >= max_k:
             min_k = max_k / 2
             warnings.warn(
                 "max density threshold too large, using " + str(min_k) + " instead."
             )
+        return ss, _grid_linspace(min_k, max_k, granularity)[::-1]
 
-        ss = _grid_linspace(min_s, max_s, granularity)
-        ks = _grid_linspace(min_k, max_k, granularity)[::-1]
+    def rank_invariant_on_regular_grid(
+        self, min_s, max_s, max_k, min_k, granularity, reduced=False, n_jobs=1
+    ):
+        ss, ks = self._regular_grid(min_s, max_s, max_k, min_k, granularity)
         ri = self._rank_invariant(ss, ks, n_jobs=n_jobs, reduced=reduced)
         # need to cast explicitly to int64 for windows compatibility
         rdr = rank_decomposition_2d_rectangles(np.array(ri, dtype=np.int64))
@@ -745,25 +845,7 @@ class _DegreeRipsBifiltration:
         reduced=False,
         n_jobs=1,
     ):
-        if min_k >= max_k:
-            raise ValueError("min_k must be smaller than max_k.")
-        if min_s >= max_s:
-            raise ValueError("min_s must be smaller than max_s.")
-        if max_k > self._mpspace.max_fitted_density():
-            max_k = min(max_k, self._mpspace.max_fitted_density())
-            warnings.warn(
-                "Not enough neighbors to compute chosen max density threshold, using "
-                + str(max_k)
-                + " instead. If needed, re-initialize the Persistable instance with a larger n_neighbors."
-            )
-        if min_k >= max_k:
-            min_k = max_k / 2
-            warnings.warn(
-                "max density threshold too large, using " + str(min_k) + " instead."
-            )
-
-        ss = _grid_linspace(min_s, max_s, granularity)
-        ks = _grid_linspace(min_k, max_k, granularity)[::-1]
+        ss, ks = self._regular_grid(min_s, max_s, max_k, min_k, granularity)
         hf = self._hilbert_function(ss, ks, reduced=reduced, n_jobs=n_jobs)
         return ss, ks, hf, signed_betti(hf)
 
@@ -799,6 +881,33 @@ class _MetricSpace:
         self._fit_metric(X, metric, leaf_size, **kwargs)
 
     def _fit_metric(self, X, metric, leaf_size, **kwargs):
+        if metric == "precomputed":
+            error = "The distance matrix must be real, square, finite, nonnegative, and symmetric with a zero diagonal."
+            if X.ndim != 2 or X.shape[0] != X.shape[1]:
+                raise ValueError(error)
+            if X.dtype.kind == "O":
+                finite = all(_is_finite_real(value) for value in X.flat)
+            else:
+                finite = X.dtype.kind in "buif" and np.all(np.isfinite(X))
+            if not finite or np.any(X < 0) or np.any(np.diag(X) != 0):
+                raise ValueError(error)
+            if not np.array_equal(X, X.T):
+                if X.dtype.kind == "O":
+                    try:
+                        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                            numeric = X.astype(np.longdouble)
+                    except OverflowError as exception:
+                        raise ValueError(error) from exception
+                    if not np.all(np.isfinite(numeric)) or np.any((X != 0) & (numeric == 0)):
+                        raise ValueError(error)
+                    X = numeric
+                else:
+                    X = np.asarray(X, dtype=np.result_type(X.dtype, np.double))
+                if not np.allclose(X, X.T, rtol=1e-12, atol=1e-15):
+                    raise ValueError(error)
+                half_max = np.finfo(X.dtype).max / 2
+                scale = np.where((X > half_max) | (X.T > half_max), 0.5, 1.0)
+                X = (X * scale + X.T * scale) / (2 * scale)
         # save point cloud
         self._size = X.shape[0]
         self._dimension = X.shape[1]
@@ -829,7 +938,7 @@ class _MetricSpace:
 
             self._dist_metric = DistanceMetric.get_metric(self._metric, **self._kwargs)
         elif metric == "precomputed":
-            self._dist_mat = np.array(X)
+            self._dist_mat = np.array(X, order="C")
             self._dist_metric = self._dist_mat
         else:
             raise ValueError("Metric given is not supported.")
@@ -869,12 +978,9 @@ class _MetricSpace:
             maxs_given_by_n_neighbors = np.min(_nn_distance[:, -1])
             self._maxs = maxs_given_by_n_neighbors
         else:
-            self._n_neighbors = self._size
+            neighbors = np.argsort(self._dist_mat, axis=1)
+            _nn_distance = np.take_along_axis(self._dist_mat, neighbors, axis=1)
             self._maxs = 0
-            neighbors = np.argsort(self._dist_mat)
-            _nn_distance = self._dist_mat[
-                np.arange(len(self._dist_mat)), neighbors.transpose()
-            ].transpose()
         self._fitted_nn = True
 
         self._nn_indices = np.array(neighbors, dtype=np.intp)
@@ -892,9 +998,7 @@ class _MetricSpace:
     def generalized_single_linkage(self, core_distances):
         if self._metric in kdtree_valid_metrics:
             if self._dimension > self._MAX_DIM_USE_BORUVKA:
-                X = self._points
-                if not X.flags["C_CONTIGUOUS"]:
-                    X = np.array(X, dtype=np.double, order="C")
+                X = np.ascontiguousarray(self._points, dtype=np.double)
                 sl = mst_linkage_core_vector(X, core_distances, self._dist_metric)
             else:
                 sl = KDTreeBoruvkaAlgorithm(
@@ -906,9 +1010,7 @@ class _MetricSpace:
                 ).spanning_tree()
         elif self._metric in balltree_valid_metrics:
             if self._dimension > self._MAX_DIM_USE_BORUVKA:
-                X = self._points
-                if not X.flags["C_CONTIGUOUS"]:
-                    X = np.array(X, dtype=np.double, order="C")
+                X = np.ascontiguousarray(self._points, dtype=np.double)
                 sl = mst_linkage_core_vector(X, core_distances, self._dist_metric)
             else:
                 sl = BallTreeBoruvkaAlgorithm(
@@ -920,7 +1022,7 @@ class _MetricSpace:
                 ).spanning_tree()
         else:
             sl = stepwise_dendrogram_with_core_distances(
-                self.size(), self._dist_mat, core_distances
+                self.size(), np.ascontiguousarray(self._dist_mat, dtype=np.double), core_distances
             )
         merges = sl[:, 0:2].astype(int)
         merges_heights = sl[:, 2]
@@ -965,63 +1067,99 @@ class _MetricSpace:
         if euclidean:
             return self._close_subsample_euclidean(subsample_size)
 
-        np.random.seed(seed)
-        random_start = np.random.randint(0, self.size())
+        random_start = np.random.RandomState(seed).randint(0, self.size())
 
         if self._metric in kdtree_valid_metrics + balltree_valid_metrics:
-            X = self._points
-            if not X.flags["C_CONTIGUOUS"]:
-                X = np.array(X, dtype=np.double, order="C")
+            X = np.ascontiguousarray(self._points, dtype=np.double)
             return close_subsample_fast_metric(
                 subsample_size, X, self._dist_metric, random_start=random_start
             )
         elif self._metric == "precomputed":
-            dist_mat = self._dist_mat
-            if not dist_mat.flags["C_CONTIGUOUS"]:
-                dist_mat = np.array(dist_mat, dtype=np.double, order="C")
             return close_subsample_distance_matrix(
-                subsample_size, dist_mat, random_start=random_start
+                subsample_size,
+                np.ascontiguousarray(self._dist_mat, dtype=np.double),
+                random_start=random_start,
             )
         else:
             raise ValueError("Metric given is not supported.")
 
-    def _close_subsample_euclidean(self, subsample_size, num_points_tolerance=100):
+    def _close_subsample_euclidean(self, subsample_size):
         X = self._points
+        if X.dtype.kind == "O":
+            X = X.astype(np.double)
+        distinct, indices, inverse = np.unique(X, axis=0, return_index=True, return_inverse=True)
+        inverse = inverse.ravel()
+        if len(distinct) < subsample_size:
+            return indices, inverse
 
-        lower_bound = 0.0
+        legacy_sample = self._legacy_euclidean_grid(X, subsample_size)
+        if legacy_sample is not None:
+            return legacy_sample
 
-        upper_bound = 1.0
-        while True:
-            W = (upper_bound * X).astype(int)
-            count = np.unique(W, axis=0).shape[0]
-
-            if count < subsample_size:
-                upper_bound *= 2
-            else:
+        coordinates = X.astype(np.result_type(X.dtype, np.double), copy=False)
+        scaled = coordinates / np.max(np.abs(coordinates))
+        lower, upper = 0.0, 1.0
+        for _ in range(53):
+            cells = (upper * scaled).astype(np.int64)
+            count = np.unique(cells, axis=0).shape[0]
+            if count >= subsample_size:
+                for _ in range(53):
+                    if count == subsample_size:
+                        _, indices, inverse = np.unique(
+                            cells, axis=0, return_index=True, return_inverse=True
+                        )
+                        return indices, inverse.ravel()
+                    midpoint = (lower + upper) / 2
+                    if midpoint == lower or midpoint == upper:
+                        break
+                    cells = (midpoint * scaled).astype(np.int64)
+                    count = np.unique(cells, axis=0).shape[0]
+                    if count < subsample_size:
+                        lower = midpoint
+                    else:
+                        upper = midpoint
                 break
+            lower, upper = upper, 2 * upper
 
-        i = 0
-        while True:
-            epsilon = (lower_bound + upper_bound) / 2
-            i += 1
-
-            W = (epsilon * X).astype(int)
-            count = np.unique(W, axis=0).shape[0]
-
-            if count > subsample_size + num_points_tolerance:
-                upper_bound = epsilon
-            elif count < subsample_size - num_points_tolerance:
-                lower_bound = epsilon
-            else:
-                break
-            if np.abs(lower_bound - upper_bound) < _TOL:
-                break
-
-        W = (epsilon * X).astype(int)
-        _, subsample_indices, subsample_representatives = np.unique(
-            W, axis=0, return_index=True, return_inverse=True
+        if len(distinct) == subsample_size:
+            return indices, inverse
+        sample, representatives = close_subsample_fast_metric(
+            subsample_size, np.ascontiguousarray(distinct, dtype=np.double), self._dist_metric
         )
-        return subsample_indices, subsample_representatives.ravel()
+        return indices[sample], representatives[inverse]
+
+    @staticmethod
+    def _legacy_euclidean_grid(X, subsample_size):
+        lower, upper = 0.0, 1.0
+        with np.errstate(over="raise", invalid="raise"):
+            try:
+                while np.isfinite(upper):
+                    cells = (upper * X).astype(int)
+                    if np.unique(cells, axis=0).shape[0] >= subsample_size:
+                        break
+                    upper *= 2
+                else:
+                    return None
+
+                while True:
+                    midpoint = lower / 2 + upper / 2
+                    cells = (midpoint * X).astype(int)
+                    count = np.unique(cells, axis=0).shape[0]
+                    if midpoint == lower or midpoint == upper:
+                        break
+                    if count > subsample_size + 100:
+                        upper = midpoint
+                    elif count < subsample_size - 100:
+                        lower = midpoint
+                    else:
+                        break
+                    if upper - lower < _TOL:
+                        break
+            except FloatingPointError:
+                return None
+
+        _, indices, inverse = np.unique(cells, axis=0, return_index=True, return_inverse=True)
+        return indices, inverse.ravel()
 
 
 # TODO:
@@ -1076,8 +1214,10 @@ class _MetricProbabilitySpace(_MetricSpace):
         self._fitted_density_estimates = True
         self._kernel_estimate = np.cumsum(self._measure[self._nn_indices], axis=1)
 
-        # set the max k for which we have enough neighbors
-        self._maxk = self._n_neighbors / self._size
+        if self._nn_indices.shape[1] == self._size:
+            np.minimum(self._kernel_estimate, 1, out=self._kernel_estimate)
+            self._kernel_estimate[:, -1] = 1
+        self._maxk = np.min(self._kernel_estimate[:, -1])
 
     def density_estimate(self, point_index, radius, max_density=1):
         """ Given a list of point indices and a radius, return the (unnormalized) \
@@ -1108,16 +1248,11 @@ class _HierarchicalClustering:
 
     def __init__(self, heights, merges, merges_heights, start, end):
         # assumes heights and merges_heights are between start and end
-        self._merges = np.array(merges, dtype=int)
+        self._merges = np.array(merges, dtype=int).reshape(-1, 2)
         self._merges_heights = np.array(merges_heights, dtype=float)
         self._heights = np.array(heights, dtype=float)
         self._start = start
         self._end = end
-        # persistence_diagram_h0 will fail if it receives an empty array
-        if self._merges.shape[0] == 0:
-            # we make the first (zeroth) element merge with itself as soon as it is born
-            self._merges = np.array([[0, 0]], dtype=int)
-            self._merges_heights = np.array([self._heights[0]], dtype=float)
 
     def merges_heights(self):
         return self._merges_heights
@@ -1157,73 +1292,22 @@ class _HierarchicalClustering:
 
     def cut(self, cut_height):
         end = min(self._end, cut_height)
-        heights = self._heights
-        merges = self._merges
-        merges_heights = self._merges_heights
-        n_points = heights.shape[0]
-        n_merges = merges.shape[0]
-        # this orders the point by appearance
-        appearances = np.argsort(heights)
-        # contains the current clusters
-        uf = DisjointSet()
-        # height index
-        hind = 0
-        # merge index
-        mind = 0
-        current_appearence_height = heights[appearances[0]]
-        current_merge_height = merges_heights[0]
-        while True:
-            # while there is no merge
-            while (
-                hind < n_points
-                and heights[appearances[hind]] <= current_merge_height
-                and heights[appearances[hind]] <= end
-            ):
-                # add all points that are born as new clusters
-                uf.add(appearances[hind])
-                hind += 1
-                if hind == n_points:
-                    current_appearence_height = end
-                else:
-                    current_appearence_height = heights[appearances[hind]]
-            # while there is no cluster being born
-            while (
-                mind < n_merges
-                and merges_heights[mind] < current_appearence_height
-                and merges_heights[mind] <= end
-            ):
-                xy = merges[mind]
-                x, y = xy
-                uf.merge(x, y)
-                mind += 1
-                if mind == n_merges:
-                    current_merge_height = end
-                else:
-                    current_merge_height = merges_heights[mind]
-            if (hind == n_points or heights[appearances[hind]] >= end) and (
-                mind == n_merges or merges_heights[mind] >= end
-            ):
-                break
-        # contains the flat clusters
-        clusters = []
-        # go through all clusters
-        for c in uf.subsets():
-            c = list(c)
-            clusters.append(list(c))
-        current_cluster = 0
-        res = np.full(n_points, -1)
-        for cl in clusters:
-            for x in cl:
-                if x < n_points:
-                    res[x] = current_cluster
-            current_cluster += 1
+        active = np.flatnonzero(self._heights <= end)
+        uf = DisjointSet(active[np.argsort(self._heights[active])])
+        for x, y in self._merges[self._merges_heights <= end]:
+            uf.merge(x, y)
+
+        res = np.full(self._heights.size, -1)
+        for label, cluster in enumerate(uf.subsets()):
+            res[list(cluster)] = label
         return res
     
     def _compute_threshold(self, n_clusters):
-        """Compute threshold such that the persistence-based flattening
-        has ``n_clusters`` clusters."""
+        """Select a persistence threshold for at most ``n_clusters`` clusters."""
 
         bd = self.persistence_diagram()
+        if bd.size == 0:
+            return np.inf
         pers = np.abs(bd[:, 0] - bd[:, 1])
         # TODO: use sort from largest to smallest and make the logic below simpler
         spers = np.sort(pers)
@@ -1232,19 +1316,26 @@ class _HierarchicalClustering:
                 warnings.warn(
                     "n_clusters is larger than the number of gaps, using n_clusters = number of gaps."
                 )
-            threshold = spers[0] / 2
+            threshold = max(spers[0] / 2, np.nextafter(_TOL, np.inf))
         else:
-            if np.abs(spers[-n_clusters] - spers[-(n_clusters + 1)]) < _TOL:
+            upper, lower = spers[-n_clusters], spers[-n_clusters - 1]
+            if upper == lower or upper - lower < _TOL:
                 warnings.warn(
                     "The gap selected is too small to produce a reliable clustering."
                 )
-            threshold = (spers[-n_clusters] + spers[-(n_clusters + 1)]) / 2
+            if upper == lower == np.inf:
+                return None
+            threshold = max(lower + (upper - lower) / 2, np.nextafter(lower, np.inf))
 
         return threshold
 
     def persistence_based_flattening(
         self, threshold, flattening_mode, keep_low_persistence_clusters
     ):
+        if threshold is None:
+            if flattening_mode == "conservative" or not keep_low_persistence_clusters:
+                return np.full(self._heights.size, -1)
+            threshold = np.inf
         if flattening_mode=="conservative":
             return self._conservative_persistence_based_flattening(threshold)
         else:
@@ -1271,8 +1362,8 @@ class _HierarchicalClustering:
         hind = 0
         # merge index
         mind = 0
-        current_appearence_height = heights[appearances[0]]
-        current_merge_height = merges_heights[0]
+        current_appearence_height = heights[appearances[0]] if n_points else end
+        current_merge_height = merges_heights[0] if n_merges else end
         while True:
             # while there is no merge
             while (
@@ -1303,8 +1394,8 @@ class _HierarchicalClustering:
                 # if one of them has not lived more than the threshold, merge them
                 # otherwise, don't
                 if (
-                    bx + threshold > merges_heights[mind]
-                    or by + threshold > merges_heights[mind]
+                    merges_heights[mind] - bx < threshold
+                    or merges_heights[mind] - by < threshold
                 ):
                     uf.merge(x, y)
                     rxy = uf.__getitem__(x)
@@ -1324,7 +1415,7 @@ class _HierarchicalClustering:
         for c in uf.subsets():
             c = list(c)
             rc = uf.__getitem__(c[0])
-            if (clusters_birth[rc] + threshold <= end) or keep_low_persistence_clusters:
+            if (end - clusters_birth[rc] >= threshold) or keep_low_persistence_clusters:
                 clusters.append(list(c))
         current_cluster = 0
         res = np.full(n_points, -1)
@@ -1355,8 +1446,8 @@ class _HierarchicalClustering:
         hind = 0
         # merge index
         mind = 0
-        current_appearence_height = heights[appearances[0]]
-        current_merge_height = merges_heights[0]
+        current_appearence_height = heights[appearances[0]] if n_points else end
+        current_merge_height = merges_heights[0] if n_merges else end
         while True:
             # while there is no merge
             while (
@@ -1388,8 +1479,8 @@ class _HierarchicalClustering:
                     by = clusters_birth[ry]
                     # if both have lived for more than the threshold, have them as flat clusters
                     if (
-                        bx + threshold <= merges_heights[mind]
-                        and by + threshold <= merges_heights[mind]
+                        merges_heights[mind] - bx >= threshold
+                        and merges_heights[mind] - by >= threshold
                     ):
                         clusters.append(list(uf.subset(x)))
                         clusters.append(list(uf.subset(y)))
@@ -1417,7 +1508,7 @@ class _HierarchicalClustering:
                         x, y = y, x
                         rx, ry = ry, rx
                     # if x has lived for longer than the threshold, have it as a flat cluster
-                    if clusters_birth[rx] + threshold <= merges_heights[mind]:
+                    if merges_heights[mind] - clusters_birth[rx] >= threshold:
                         clusters.append(list(uf.subset(x)))
                     # then merge the clusters into a dead cluster
                     uf.merge(x, y)
@@ -1437,7 +1528,7 @@ class _HierarchicalClustering:
             if x in uf._indices:
                 rx = uf.__getitem__(x)
                 if rx not in clusters_died:
-                    if clusters_birth[rx] + threshold <= end:
+                    if end - clusters_birth[rx] >= threshold:
                         clusters.append(list(uf.subset(x)))
                     clusters_died[rx] = True
         current_cluster = 0
@@ -1457,11 +1548,9 @@ class _HierarchicalClustering:
             np.array(self._merges, dtype=np.int64),
             _double_buffer(self._merges_heights),
         )
-        pd = np.array(pd)
-        if pd.shape[0] == 0:
-            return np.array([])
+        pd = np.asarray(pd).reshape(-1, 2)
         pd = pd[np.abs(pd[:, 0] - pd[:, 1]) > tol]
-        if reduced:
+        if reduced and pd.size:
             to_delete = np.argmax(pd[:, 1] - pd[:, 0])
             return np.delete(pd, to_delete, axis=0)
         return pd
@@ -1505,23 +1594,21 @@ class FilteredGraph:
     def _to_hc(self):
 
         if self.edges.shape[0] > 0:
-            # shift edge weights to be strictly positive before computing mst
-            # as scipy sparse matrix mst implementation treats
-            # edges with weight zero as not there
-            if (min_weight := np.amin(self.edge_values)) < 0:
-                shift = np.abs(min_weight) + 1
-            else:
-                shift = 1
-            shifted_edge_values = self.edge_values + shift
-
+            edges = np.asarray(self.edges, dtype=np.intp) if self.edges.dtype.kind == "O" else self.edges
+            edges, indices, inverse = np.unique(
+                np.sort(edges, axis=1), axis=0, return_index=True, return_inverse=True
+            )
+            edge_values = np.asarray(self.edge_values)
+            earliest = edge_values[indices]
+            np.minimum.at(earliest, inverse.ravel(), edge_values)
+            values, ranks = np.unique(earliest, return_inverse=True)
             matrix = csr_matrix(
-                    (shifted_edge_values, (self.edges[:, 0], self.edges[:, 1])), 
-                    (self.num_vertices, self.num_vertices)
-                )
+                (ranks.ravel() + 1, (edges[:, 0], edges[:, 1])),
+                (self.num_vertices, self.num_vertices),
+            )
             mst = sparse_matrix_minimum_spanning_tree(matrix)
             Is, Js = mst.nonzero()
-            # we now undo the shift
-            vals = np.array(mst[Is, Js])[0] - shift
+            vals = values[np.asarray(mst[Is, Js])[0].astype(np.intp) - 1]
             sort_indices = np.argsort(vals)
             Is = Is[sort_indices]
             Js = Js[sort_indices]
@@ -1534,10 +1621,9 @@ class FilteredGraph:
             merges = np.array([], dtype=int)
             merges_heights = np.array([])
 
-        hc = _HierarchicalClustering(
-            self.vertex_values, merges, merges_heights, 
-            self.start, self.end
-        )
+        start = float(self.start) if isinstance(self.start, Decimal) else self.start
+        end = float(self.end) if isinstance(self.end, Decimal) else self.end
+        hc = _HierarchicalClustering(self.vertex_values, merges, merges_heights, start, end)
 
         # for numerical reasons, it's possible that a vertex will be merged
         # before it's born
@@ -1565,7 +1651,8 @@ class FilteredGraph:
         """Compute the persistence-based flattening of the filtered graph.
         
         n_clusters: int
-            The desired number of clusters in the output.
+            The desired number of clusters in the output. If the cutoff splits
+            bars of equal persistence, all bars at that persistence are excluded.
 
         flattening_mode: string, optional, default is "conservative"
             Use "conservative" for the persistence-based flattening algorithm
@@ -1576,8 +1663,9 @@ class FilteredGraph:
 
         keep_low_persistence_clusters: boolean, optional, default is False       
         """
+        count = _validate_flattening_parameters(n_clusters, flattening_mode)
         hc = self._to_hc()
-        threshold = hc._compute_threshold(n_clusters)
+        threshold = hc._compute_threshold(count)
         cl = hc.persistence_based_flattening(
             threshold,
             flattening_mode=flattening_mode,

@@ -7,8 +7,6 @@
 import numpy as np
 cimport numpy as np
 
-from libc.float cimport DBL_MAX
-
 from .borrowed.dist_metrics cimport DistanceMetric
 
 
@@ -18,6 +16,8 @@ cpdef close_subsample_distance_matrix(
     random_start=0
 ):
     cdef np.int64_t dim = dist_mat.shape[0]
+    if not 1 <= subsample_size <= dim:
+        raise ValueError("subsample_size must be between 1 and the number of points.")
 
     cdef np.double_t[:, ::1] dist_mat_view = dist_mat
 
@@ -28,36 +28,32 @@ cpdef close_subsample_distance_matrix(
 
     idx_perm = np.zeros(subsample_size, dtype=np.int64)
     cdef np.int64_t[:] idx_perm_view = idx_perm
-    radii = np.zeros(subsample_size)
-    cdef np.double_t[:] radii_view = radii
     representatives = np.zeros(dim, dtype=np.int64)
     cdef np.int64_t[:] representatives_view = representatives
 
-    cdef np.double_t[:] ds = np.full(dim, np.inf)
+    cdef np.double_t[:] ds = np.empty(dim)
 
     idx = random_start
     idx_perm_view[0] = idx
     for j in range(0, dim):
-        ds[j] = dist_mat[idx,j]
-        representatives_view[j] = 0
+        ds[j] = dist_mat[idx, j]
+    ds[idx] = -1
 
     for i in range(1, subsample_size):
         idx = np.argmax(ds)
         idx_perm_view[i] = idx
-        radii_view[i - 1] = ds[idx]
+        ds[idx] = -1
+        representatives_view[idx] = i
         for j in range(0, dim):
             val1 = ds[j]
-            val2 = dist_mat[idx,j]
-            if val1 < val2:
-                ds[j] = val1
-            else:
+            if val1 < 0:
+                continue
+            val2 = dist_mat[idx, j]
+            if val2 <= val1:
                 ds[j] = val2
                 representatives_view[j] = i
 
-    radii_view[-1] = np.max(ds)
-
     return idx_perm, representatives
-    #return idx_perm, radii, representatives
 
 
 cpdef close_subsample_fast_metric(
@@ -67,6 +63,8 @@ cpdef close_subsample_fast_metric(
     random_start=0
 ):
     cdef np.int64_t dim = raw_data.shape[0]
+    if not 1 <= subsample_size <= dim:
+        raise ValueError("subsample_size must be between 1 and the number of points.")
     cdef np.int64_t num_features
     num_features = raw_data.shape[1]
 
@@ -83,12 +81,10 @@ cpdef close_subsample_fast_metric(
 
     idx_perm = np.zeros(subsample_size, dtype=np.int64)
     cdef np.int64_t[:] idx_perm_view = idx_perm
-    radii = np.zeros(subsample_size)
-    cdef np.double_t[:] radii_view = radii
     representatives = np.zeros(dim, dtype=np.int64)
     cdef np.int64_t[:] representatives_view = representatives
 
-    cdef np.double_t[:] ds = np.full(dim, np.inf)
+    cdef np.double_t[:] ds = np.empty(dim)
 
     idx = random_start
     idx_perm_view[0] = idx
@@ -97,24 +93,22 @@ cpdef close_subsample_fast_metric(
         ds[j] = dist_metric.dist(&raw_data_ptr[num_features * idx],
                                  &raw_data_ptr[num_features * j],
                                  num_features)
-        representatives_view[j] = 0
+    ds[idx] = -1
 
     for i in range(1, subsample_size):
         idx = np.argmax(ds)
         idx_perm_view[i] = idx
-        radii_view[i - 1] = ds[idx]
+        ds[idx] = -1
+        representatives_view[idx] = i
         for j in range(0, dim):
             val1 = ds[j]
+            if val1 < 0:
+                continue
             val2 = dist_metric.dist(&raw_data_ptr[num_features * idx],
                                      &raw_data_ptr[num_features * j],
                                      num_features)
-            if val1 < val2:
-                ds[j] = val1
-            else:
+            if val2 <= val1:
                 ds[j] = val2
                 representatives_view[j] = i
 
-    radii_view[-1] = np.max(ds)
-
     return idx_perm, representatives
-    #return idx_perm, radii, representatives

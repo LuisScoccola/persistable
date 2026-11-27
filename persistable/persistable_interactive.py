@@ -13,8 +13,8 @@ import json
 import dash
 from dash import dcc, html, DiskcacheManager, ctx
 from dash.exceptions import PreventUpdate
-import click
 import socket
+from .persistable import _is_positive_integer
 from ._vineyard import Vineyard
 
 import threading
@@ -166,7 +166,7 @@ def compute_defaults(end, default_granularity):
         MIN_DENSITY_THRESHOLD: 0,
         MAX_DENSITY_THRESHOLD: end[1],
         MIN_DIST_SCALE: 0,
-        MAX_DIST_SCALE: end[0],
+        MAX_DIST_SCALE: end[0] if end[0] > 0 else 1.0,
         GRANULARITY_RI: d0[GRANULARITY] // 5,
         GRANULARITY_PV: d0[GRANULARITY] // 2,
         NUM_JOBS_CCF: 1,
@@ -274,15 +274,6 @@ class PersistableInteractive:
             app.logger.setLevel(logging.WARNING)
             logging.getLogger("werkzeug").setLevel(logging.ERROR)
 
-            def secho(text, file=None, nl=None, err=None, color=None, **styles):
-                pass
-
-            def echo(text, file=None, nl=None, err=None, color=None, **styles):
-                pass
-
-            click.echo = echo
-            click.secho = secho
-
         self._app = dash.Dash(
             __name__,
             background_callback_manager=background_callback_manager,
@@ -316,11 +307,12 @@ class PersistableInteractive:
         can then be used as the optional input of the ``start_ui()`` method.
 
         returns: dictionary
+        raises: RuntimeError if the UI is not ready.
         """
-        self._parameters_sem.acquire()
-        state = self._ui_state.copy()
-        self._parameters_sem.release()
-        return state
+        with self._parameters_sem:
+            if self._ui_state is None:
+                raise RuntimeError("The UI is not ready. Open it in a browser before saving its state.")
+            return self._ui_state.copy()
 
     def cluster(
         self, flattening_mode="conservative", keep_low_persistence_clusters=False
@@ -553,7 +545,7 @@ class PersistableInteractive:
                                                     "Line",
                                                     "Family of lines",
                                                 ],
-                                                "Off",
+                                                ui_state.get(INTERACTIVE_INPUTS_SELECTION, "Off"),
                                                 id=INTERACTIVE_INPUTS_SELECTION,
                                                 className=VALUE,
                                             ),
@@ -1669,8 +1661,11 @@ class PersistableInteractive:
             ccf = np.array(json.loads(d[STORED_CCF + DATA]))
             x_ticks = np.array(json.loads(d[STORED_X_TICKS_CCF + DATA]))
             y_ticks = np.array(json.loads(d[STORED_Y_TICKS_CCF + DATA]))
+            if len(ccf) == 0:
+                d[STORED_CCF_DRAWING + DATA] = plotly.io.to_json(go.Figure())
+                return d
             delta_x_ccf = (x_ticks[1] - x_ticks[0]) / 2
-            delta_y_ccf = (y_ticks[1] - y_ticks[0]) / 2
+            delta_y_ccf = (y_ticks[1] - y_ticks[0]) / 2 if len(y_ticks) > 1 else 0
 
             def fn_x(x):
                 return x + delta_x_ccf
@@ -1781,8 +1776,11 @@ class PersistableInteractive:
 
             x_ticks_ccf = json.loads(d[STORED_X_TICKS_CCF + DATA])
             y_ticks_ccf = json.loads(d[STORED_Y_TICKS_CCF + DATA])
+            if not x_ticks_ccf:
+                d[CCF_PLOT + FIGURE] = fig
+                return d
             delta_x_ccf = (x_ticks_ccf[1] - x_ticks_ccf[0]) / 2
-            delta_y_ccf = (y_ticks_ccf[1] - y_ticks_ccf[0]) / 2
+            delta_y_ccf = (y_ticks_ccf[1] - y_ticks_ccf[0]) / 2 if len(y_ticks_ccf) > 1 else 0
             x_ticks_ccf.append(np.array(x_ticks_ccf[-1]) + 2 * delta_x_ccf)
             y_ticks_ccf.append(np.array(y_ticks_ccf[-1]) + 2 * delta_y_ccf)
 
@@ -1829,7 +1827,7 @@ class PersistableInteractive:
                     x_ticks = json.loads(d[STORED_X_TICKS_RI + DATA])
                     y_ticks = json.loads(d[STORED_Y_TICKS_RI + DATA])
                     delta_x = (x_ticks[1] - x_ticks[0]) / 2
-                    delta_y = (y_ticks[1] - y_ticks[0]) / 2
+                    delta_y = (y_ticks[1] - y_ticks[0]) / 2 if len(y_ticks) > 1 else 0
                     x_ticks.append(np.array(x_ticks[-1]) + 2 * delta_x)
                     y_ticks.append(np.array(y_ticks[-1]) + 2 * delta_y)
 
@@ -2105,7 +2103,7 @@ class PersistableInteractive:
                             (
                                 d[MAX_DENSITY_THRESHOLD + VALUE]
                                 - d[MIN_DENSITY_THRESHOLD + VALUE]
-                            ),
+                            ) or 1,
                         ]
                         alpha = np.array(alpha) / ratio
 
@@ -2118,6 +2116,7 @@ class PersistableInteractive:
 
                         lengths = pd[:, 1] - pd[:, 0]
                         pd = pd[np.argsort(lengths)[::-1]]
+                        gap = d[PD_GAP + VALUE]
                         for i, point in enumerate(pd):
                             l = end_x - st_x
                             p_st = point[0]
@@ -2132,7 +2131,7 @@ class PersistableInteractive:
                             r_end = q_end + (i + 1) * tau
                             color = (
                                 "rgba(34, 139, 34, 1)"
-                                if i < d[PD_GAP + VALUE]
+                                if (_is_positive_integer(gap) and i < gap)
                                 or d[DISPLAY_PARAMETER_SELECTION_PD + VALUE] == "Off"
                                 else "rgba(34, 139, 34, 0.3)"
                             )
@@ -2184,7 +2183,7 @@ class PersistableInteractive:
                         (
                             d[MAX_DENSITY_THRESHOLD + VALUE]
                             - d[MIN_DENSITY_THRESHOLD + VALUE]
-                        ),
+                        ) or 1,
                     ]
                     alpha = np.array(alpha) / ratio
 
@@ -2211,7 +2210,7 @@ class PersistableInteractive:
                         r_end = q_end + (i + 1) * tau
                         color = (
                             "rgba(34, 139, 34, 1)"
-                            if i < d[PV_GAP + VALUE]
+                            if i < params["n_clusters"]
                             else "rgba(34, 139, 34, 0.3)"
                         )
                         fig.add_trace(
@@ -2235,10 +2234,11 @@ class PersistableInteractive:
 
             if d[Y_COVARIANT + VALUE] == "Cov":
                 ybounds = ybounds[::-1]
-            fig.update_layout(
-                xaxis=dict(range=xbounds),
-                yaxis=dict(range=ybounds),
-            )
+            fig.update_xaxes(range=xbounds)
+            if ybounds[0] == ybounds[1]:
+                fig.update_yaxes(autorange=True, tickvals=[ybounds[0]])
+            else:
+                fig.update_yaxes(range=ybounds)
 
             d[CCF_PLOT + FIGURE] = fig
             return d
@@ -2308,7 +2308,10 @@ class PersistableInteractive:
                 except ValueError:
                     out += traceback.format_exc()
                     d[STORED_CCF_COMPUTATION_WARNINGS + DATA] = json.dumps(out)
-                    d[STORED_CCF + DATA] = None
+                    d[STORED_CCF + DATA] = json.dumps([])
+                    d[STORED_X_TICKS_CCF + DATA] = json.dumps([])
+                    d[STORED_Y_TICKS_CCF + DATA] = json.dumps([])
+                    d[STORED_BETTI + DATA] = json.dumps([])
                     d[CCF_PLOT_CONTROLS_DIV + HIDDEN] = True
                     return d
 
@@ -2400,8 +2403,10 @@ class PersistableInteractive:
                 except ValueError:
                     out += traceback.format_exc()
                     d[STORED_RI_COMPUTATION_WARNINGS + DATA] = json.dumps(out)
-                    d[STORED_SIGNED_BARCODE_RECTANGLES + DATA] = None
-                    d[STORED_SIGNED_BARCODE_HOOKS + DATA] = None
+                    d[STORED_SIGNED_BARCODE_RECTANGLES + DATA] = json.dumps([])
+                    d[STORED_SIGNED_BARCODE_HOOKS + DATA] = json.dumps([])
+                    d[STORED_X_TICKS_RI + DATA] = json.dumps([])
+                    d[STORED_Y_TICKS_RI + DATA] = json.dumps([])
                     return d
 
             for a in w:
@@ -2489,7 +2494,7 @@ class PersistableInteractive:
                     d[STORED_PV_COMPUTATION_WARNINGS + DATA] = json.dumps(out)
                     d[STORED_PV + DATA] = None
                     d[LINE + "max"] = granularity
-                    d[LINE + VALUE] = granularity // 2
+                    d[LINE + VALUE] = max(1, granularity // 2)
                     d[EXPORT_PARAMETERS_BUTTON_PV + DISABLED] = True
                     d[PV_PLOT_CONTROLS_DIV + HIDDEN] = True
                     return d
@@ -2502,7 +2507,7 @@ class PersistableInteractive:
             d[STORED_PV + DATA] = json.dumps(pv.__dict__)
             d[STORED_PV_COMPUTATION_WARNINGS + DATA] = json.dumps(out)
             d[LINE + "max"] = granularity
-            d[LINE + VALUE] = granularity // 2
+            d[LINE + VALUE] = max(1, granularity // 2)
             d[EXPORT_PARAMETERS_BUTTON_PV + DISABLED] = False
 
             d[PV_PLOT_CONTROLS_DIV + HIDDEN] = False
@@ -2689,8 +2694,9 @@ class PersistableInteractive:
                     )
 
                     # draw gap
-                    if d[DISPLAY_PARAMETER_SELECTION_PD + VALUE] == "On":
-                        gap = d[PD_GAP + VALUE] - 1
+                    gap = d[PD_GAP + VALUE]
+                    if d[DISPLAY_PARAMETER_SELECTION_PD + VALUE] == "On" and _is_positive_integer(gap):
+                        gap -= 1
                         prominences = saved_pd[:, 1] - saved_pd[:, 0]
                         prominences = np.sort(prominences)[::-1]
                         # only plot gap if gap makes sense
@@ -2820,8 +2826,12 @@ class PersistableInteractive:
                         )
             values = np.array(_vineyard_values)
 
-            if d[DISPLAY_PARAMETER_SELECTION_PV + VALUE] == "On":
-                fig.add_vline(x=d[LINE + VALUE], line_color="grey")
+            selected = d[LINE + VALUE]
+            if (
+                d[DISPLAY_PARAMETER_SELECTION_PV + VALUE] == "On"
+                and valid_vineyard_line(selected, vineyard._parameters)
+            ):
+                fig.add_vline(x=selected, line_color="grey")
 
             if len(values) > 0:
                 if d[PROM_VIN_SCALE + VALUE] == "Log":
@@ -2843,6 +2853,24 @@ class PersistableInteractive:
 
             return d
 
+        def valid_vineyard_line(line, parameters):
+            return type(line) is int and 1 <= line <= len(parameters)
+
+        def vineyard_selection(d):
+            data = d[STORED_PV + DATA]
+            gap = d[PV_GAP + VALUE]
+            if data is None or not _is_positive_integer(gap):
+                return None, []
+            vineyard = json.loads(data)
+            selected = d[LINE + VALUE]
+            if not valid_vineyard_line(selected, vineyard["_parameters"]):
+                return None, []
+            start, end = vineyard["_parameters"][selected - 1]
+            return (
+                {"n_clusters": gap, "start": start, "end": end},
+                vineyard["_persistence_diagrams"][selected - 1],
+            )
+
         @dash_callback(
             [
                 [PV_GAP, VALUE, IN],
@@ -2854,23 +2882,11 @@ class PersistableInteractive:
                 [STORED_PD_BY_PV, DATA],
             ],
             True,
+            prevent_update_with_none_input=False,
         )
         def fix_parameters(d):
-            vineyard_as_dict = json.loads(d[STORED_PV + DATA])
-            vineyard = Vineyard(
-                vineyard_as_dict["_parameters"],
-                vineyard_as_dict["_persistence_diagrams"],
-            )
-            line = vineyard._parameters[d[LINE + VALUE] - 1]
-            params = {
-                "n_clusters": d[PV_GAP + VALUE],
-                "start": line[0],
-                "end": line[1],
-            }
-            d[PV_FIXED_PARAMETERS + DATA] = json.dumps(params)
-
-            pd = vineyard._persistence_diagrams[d[LINE + VALUE] - 1]
-
+            params, pd = vineyard_selection(d)
+            d[PV_FIXED_PARAMETERS + DATA] = json.dumps(params or {})
             d[STORED_PD_BY_PV + DATA] = json.dumps(pd)
 
             return d
@@ -2880,12 +2896,11 @@ class PersistableInteractive:
                 [EXPORT_PARAMETERS_BUTTON_PV, N_CLICKS, IN],
                 [EXPORT_PARAMETERS_BUTTON_PD, N_CLICKS, IN],
                 [EXPORT_PARAMETERS_BUTTON_DBSCAN, N_CLICKS, IN],
-                [PV_FIXED_PARAMETERS, DATA, ST],
+                [STORED_PV, DATA, ST],
+                [LINE, VALUE, ST],
+                [PV_GAP, VALUE, ST],
                 [PD_GAP, VALUE, ST],
-                [X_START_LINE, VALUE, ST],
-                [Y_START_LINE, VALUE, ST],
-                [X_END_LINE, VALUE, ST],
-                [Y_END_LINE, VALUE, ST],
+                [STORED_PARAMETERS_AND_PD_BY_PD, DATA, ST],
                 [X_POINT, VALUE, ST],
                 [Y_POINT, VALUE, ST],
             ],
@@ -2895,13 +2910,16 @@ class PersistableInteractive:
         )
         def export_parameters(d):
             if ctx.triggered_id == EXPORT_PARAMETERS_BUTTON_PV:
-                params = json.loads(d[PV_FIXED_PARAMETERS + DATA])
+                params, _ = vineyard_selection(d)
+                if params is None:
+                    raise PreventUpdate
             elif ctx.triggered_id == EXPORT_PARAMETERS_BUTTON_PD:
-                params = {
-                    "n_clusters": d[PD_GAP + VALUE],
-                    "start": [d[X_START_LINE + VALUE], d[Y_START_LINE + VALUE]],
-                    "end": [d[X_END_LINE + VALUE], d[Y_END_LINE + VALUE]],
-                }
+                result = json.loads(d[STORED_PARAMETERS_AND_PD_BY_PD + DATA])
+                gap = d[PD_GAP + VALUE]
+                if not result or not _is_positive_integer(gap):
+                    raise PreventUpdate
+                (start, end), _ = result
+                params = {"n_clusters": gap, "start": start, "end": end}
             elif ctx.triggered_id == EXPORT_PARAMETERS_BUTTON_DBSCAN:
                 params = {"point": (d[X_POINT + VALUE], d[Y_POINT + VALUE])}
             else:
@@ -2928,6 +2946,7 @@ class PersistableInteractive:
                 [NUM_JOBS_PV, VALUE, IN],
                 [NUM_JOBS_RI, VALUE, IN],
                 [Y_COVARIANT, VALUE, IN],
+                [INTERACTIVE_INPUTS_SELECTION, VALUE, IN],
                 [LINE, VALUE, IN],
                 [PV_GAP, VALUE, IN],
                 [PD_GAP, VALUE, IN],
