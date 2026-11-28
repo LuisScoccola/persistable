@@ -23,20 +23,14 @@ from .signed_betti_numbers import (
 )
 import numpy as np
 import warnings
-from sklearn.neighbors import KDTree, BallTree
 from scipy.cluster.hierarchy import DisjointSet
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import (
     minimum_spanning_tree as sparse_matrix_minimum_spanning_tree,
 )
-from scipy.stats import mode
 from joblib import Parallel, delayed
 from joblib.parallel import cpu_count
 
-
-
-kdtree_valid_metrics = KDTree.valid_metrics
-balltree_valid_metrics = BallTree.valid_metrics
 
 _TOL = 1e-08
 # starting when we consider a dataset large
@@ -919,33 +913,27 @@ class _MetricSpace:
         # save metric and spatial tree
         self._metric = metric
         self._leaf_size = leaf_size
-        if metric in kdtree_valid_metrics + balltree_valid_metrics:
-            leaf_size_boruvka = 3 if self._leaf_size < 3 else self._leaf_size // 3
-            if metric in kdtree_valid_metrics:
-                self._nn_tree = KDTree(
-                    X, metric=metric, leaf_size=self._leaf_size, **kwargs
-                )
-                self._boruvka_tree = KDTree(
-                    X, metric=metric, leaf_size=leaf_size_boruvka, **kwargs
-                )
-            elif metric in balltree_valid_metrics:
-                self._nn_tree = BallTree(
-                    X, metric=metric, leaf_size=self._leaf_size, **kwargs
-                )
-                self._boruvka_tree = BallTree(
-                    X, metric=metric, leaf_size=leaf_size_boruvka, **kwargs
-                )
-
-            self._dist_metric = DistanceMetric.get_metric(self._metric, **self._kwargs)
-        elif metric == "precomputed":
+        if metric == "precomputed":
             self._dist_mat = np.array(X, order="C")
             self._dist_metric = self._dist_mat
+            return
+
+        from sklearn.neighbors import BallTree, KDTree
+
+        if metric in KDTree.valid_metrics:
+            tree = KDTree
+        elif metric in BallTree.valid_metrics:
+            tree = BallTree
         else:
             raise ValueError("Metric given is not supported.")
+        leaf_size_boruvka = 3 if self._leaf_size < 3 else self._leaf_size // 3
+        self._nn_tree = tree(X, metric=metric, leaf_size=self._leaf_size, **kwargs)
+        self._boruvka_tree = tree(X, metric=metric, leaf_size=leaf_size_boruvka, **kwargs)
+        self._dist_metric = DistanceMetric.get_metric(self._metric, **self._kwargs)
 
     def _fit_nn(self, n_neighbors):
         self._n_neighbors = n_neighbors
-        if self._metric in balltree_valid_metrics + kdtree_valid_metrics:
+        if self._nn_tree is not None:
 
             def query_neighbors(points):
                 return self._nn_tree.query(
@@ -983,47 +971,34 @@ class _MetricSpace:
             self._maxs = 0
         self._fitted_nn = True
 
-        self._nn_indices = np.array(neighbors, dtype=np.intp)
-        self._nn_distance = np.array(_nn_distance)
-
-    ####def distance(self, i,j):
-    ####    if self._metric in kdtree_valid_metrics + balltree_valid_metrics:
-    ####        return self._dist_metric.dist(self._points[i], self._points[j], self._dimension)
-    ####    else:
-    ####        return self._dist_mat[i,j]
+        self._nn_indices = np.ascontiguousarray(neighbors, dtype=np.intp)
+        self._nn_distance = _nn_distance
 
     def size(self):
         return self._size
 
     def generalized_single_linkage(self, core_distances):
-        if self._metric in kdtree_valid_metrics:
-            if self._dimension > self._MAX_DIM_USE_BORUVKA:
-                X = np.ascontiguousarray(self._points, dtype=np.double)
-                sl = mst_linkage_core_vector(X, core_distances, self._dist_metric)
-            else:
-                sl = KDTreeBoruvkaAlgorithm(
-                    self._boruvka_tree,
-                    core_distances,
-                    self._nn_indices,
-                    metric=self._metric,
-                    **self._kwargs
-                ).spanning_tree()
-        elif self._metric in balltree_valid_metrics:
-            if self._dimension > self._MAX_DIM_USE_BORUVKA:
-                X = np.ascontiguousarray(self._points, dtype=np.double)
-                sl = mst_linkage_core_vector(X, core_distances, self._dist_metric)
-            else:
-                sl = BallTreeBoruvkaAlgorithm(
-                    self._boruvka_tree,
-                    core_distances,
-                    self._nn_indices,
-                    metric=self._metric,
-                    **self._kwargs
-                ).spanning_tree()
-        else:
+        if self._nn_tree is None:
             sl = stepwise_dendrogram_with_core_distances(
                 self.size(), np.ascontiguousarray(self._dist_mat, dtype=np.double), core_distances
             )
+        elif self._dimension > self._MAX_DIM_USE_BORUVKA:
+            X = np.ascontiguousarray(self._points, dtype=np.double)
+            sl = mst_linkage_core_vector(X, core_distances, self._dist_metric)
+        else:
+            from sklearn.neighbors import KDTree
+
+            algorithm = (
+                KDTreeBoruvkaAlgorithm if isinstance(self._boruvka_tree, KDTree)
+                else BallTreeBoruvkaAlgorithm
+            )
+            sl = algorithm(
+                self._boruvka_tree,
+                core_distances,
+                self._nn_indices,
+                metric=self._metric,
+                **self._kwargs
+            ).spanning_tree()
         merges = sl[:, 0:2].astype(int)
         merges_heights = sl[:, 2]
 
@@ -1034,7 +1009,7 @@ class _MetricSpace:
     def hierarchical_clustering_filtered_rips_graph(self, k_births, rips_radius):
 
         # metric tree case
-        if self._metric in kdtree_valid_metrics + balltree_valid_metrics:
+        if self._nn_tree is not None:
             s_neighbors = self._nn_tree.query_radius(self._points, rips_radius)
         # dense distance matrix case
         elif self._metric == "precomputed":
@@ -1069,7 +1044,7 @@ class _MetricSpace:
 
         random_start = np.random.RandomState(seed).randint(0, self.size())
 
-        if self._metric in kdtree_valid_metrics + balltree_valid_metrics:
+        if self._nn_tree is not None:
             X = np.ascontiguousarray(self._points, dtype=np.double)
             return close_subsample_fast_metric(
                 subsample_size, X, self._dist_metric, random_start=random_start
@@ -1212,7 +1187,8 @@ class _MetricProbabilitySpace(_MetricSpace):
 
         # fit density estimate
         self._fitted_density_estimates = True
-        self._kernel_estimate = np.cumsum(self._measure[self._nn_indices], axis=1)
+        self._kernel_estimate = self._measure[self._nn_indices]
+        np.cumsum(self._kernel_estimate, axis=1, out=self._kernel_estimate)
 
         if self._nn_indices.shape[1] == self._size:
             np.minimum(self._kernel_estimate, 1, out=self._kernel_estimate)
