@@ -65,12 +65,8 @@ cimport numpy as np
 from libc.float cimport DBL_MAX
 from libc.math cimport fabs, pow
 
-from sklearn.neighbors import KDTree, BallTree
-
-import dist_metrics as dist_metrics
-cimport dist_metrics as dist_metrics
-
-from joblib import Parallel, delayed
+from . import dist_metrics
+from . cimport dist_metrics
 
 
 cdef np.double_t INF = np.inf
@@ -250,10 +246,10 @@ cdef class KDTreeBoruvkaAlgorithm (object):
     cdef np.ndarray candidate_distance_arr
 
     ####
-    cdef const np.int_t[:, ::1] nn
+    cdef const np.intp_t[:, ::1] nn
     ####
 
-    def __init__(self, tree, core_distance, const np.int_t[:, ::1] nn, metric='euclidean', approx_min_span_tree=False, **kwargs):
+    def __init__(self, tree, core_distance, const np.intp_t[:, ::1] nn, metric='euclidean', approx_min_span_tree=False, **kwargs):
 
         self.tree = tree
         self._data = np.array(self.tree.data)
@@ -599,30 +595,28 @@ cdef class KDTreeBoruvkaAlgorithm (object):
                         self.candidate_distance_ptr[component1]):
                     continue
 
-                for j in range(point_indices2.shape[0]):
+                if self.core_distance_ptr[p] != self.candidate_distance_ptr[component1]:
+                    for j in range(point_indices2.shape[0]):
 
-                    q = point_indices2[j]
-                    component2 = self.component_of_point_ptr[q]
+                        q = point_indices2[j]
+                        component2 = self.component_of_point_ptr[q]
 
-                    if (self.core_distance_ptr[q] >
-                            self.candidate_distance_ptr[component1]):
-                        continue
+                        if (self.core_distance_ptr[q] >=
+                                self.candidate_distance_ptr[component1]):
+                            continue
 
-                    if component1 != component2:
+                        if component1 != component2:
 
-                        d = self.dist.rdist(&raw_data[self.num_features * p],
-                                            &raw_data[self.num_features * q],
-                                            self.num_features)
+                            d = self.dist.rdist(&raw_data[self.num_features * p],
+                                                &raw_data[self.num_features * q],
+                                                self.num_features)
 
-                        # mr_dist = max(distances[i, j],
-                        #               self.core_distance_ptr[p],
-                        #               self.core_distance_ptr[q])
-                        mr_dist = max(d, self.core_distance_ptr[p],
-                                          self.core_distance_ptr[q])
-                        if mr_dist < self.candidate_distance_ptr[component1]:
-                            self.candidate_distance_ptr[component1] = mr_dist
-                            self.candidate_neighbor_ptr[component1] = q
-                            self.candidate_point_ptr[component1] = p
+                            mr_dist = max(d, self.core_distance_ptr[p],
+                                              self.core_distance_ptr[q])
+                            if mr_dist < self.candidate_distance_ptr[component1]:
+                                self.candidate_distance_ptr[component1] = mr_dist
+                                self.candidate_neighbor_ptr[component1] = q
+                                self.candidate_point_ptr[component1] = p
 
                 new_upper_bound = max(new_upper_bound,
                                       self.candidate_distance_ptr[component1])
@@ -791,9 +785,9 @@ cdef class BallTreeBoruvkaAlgorithm (object):
     cdef np.ndarray candidate_neighbor_arr
     cdef np.ndarray candidate_distance_arr
 
-    cdef const np.int_t[:, ::1] nn
+    cdef const np.intp_t[:, ::1] nn
 
-    def __init__(self, tree, core_distance, const np.int_t[:,::1] nn, metric='euclidean', approx_min_span_tree=False,
+    def __init__(self, tree, core_distance, const np.intp_t[:,::1] nn, metric='euclidean', approx_min_span_tree=False,
                  **kwargs):
 
         self.tree = tree
@@ -1125,28 +1119,29 @@ cdef class BallTreeBoruvkaAlgorithm (object):
                         component1]:
                     continue
 
-                for j in range(point_indices2.shape[0]):
+                if self.core_distance_ptr[p] != self.candidate_distance_ptr[component1]:
+                    for j in range(point_indices2.shape[0]):
 
-                    q = point_indices2[j]
-                    component2 = self.component_of_point_ptr[q]
+                        q = point_indices2[j]
+                        component2 = self.component_of_point_ptr[q]
 
-                    if self.core_distance_ptr[q] > self.candidate_distance_ptr[
-                            component1]:
-                        continue
+                        if self.core_distance_ptr[q] >= self.candidate_distance_ptr[
+                                component1]:
+                            continue
 
-                    if component1 != component2:
+                        if component1 != component2:
 
-                        d = self.dist.dist(&raw_data[self.num_features * p],
-                                           &raw_data[self.num_features * q],
-                                           self.num_features)
+                            d = self.dist.dist(&raw_data[self.num_features * p],
+                                               &raw_data[self.num_features * q],
+                                               self.num_features)
 
-                        mr_dist = max(d, self.core_distance_ptr[p],
-                                          self.core_distance_ptr[q])
+                            mr_dist = max(d, self.core_distance_ptr[p],
+                                              self.core_distance_ptr[q])
 
-                        if mr_dist < self.candidate_distance_ptr[component1]:
-                            self.candidate_distance_ptr[component1] = mr_dist
-                            self.candidate_neighbor_ptr[component1] = q
-                            self.candidate_point_ptr[component1] = p
+                            if mr_dist < self.candidate_distance_ptr[component1]:
+                                self.candidate_distance_ptr[component1] = mr_dist
+                                self.candidate_neighbor_ptr[component1] = q
+                                self.candidate_point_ptr[component1] = p
 
                 new_upper_bound = max(new_upper_bound,
                                       self.candidate_distance_ptr[component1])
