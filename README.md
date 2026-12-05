@@ -51,14 +51,19 @@ clustering_labels = pi.cluster()
 
 ## Installing
 
-Make sure you are using Python 3.
-Persistable depends on the following python packages, which will be installed automatically when you install with `pip`:
-`numpy`, `scipy`, `scikit-learn`, `cython`, `plotly`, `dash`, `diskcache`, `multiprocess`, `psutil`.
-To install from pypi, simply run the following:
+From a checkout, install the core library with:
 
 ```bash
-pip install persistable-clustering
+python -m pip install .
 ```
+
+To use `PersistableInteractive`, install the `interactive` extra instead:
+
+```bash
+python -m pip install '.[interactive]'
+```
+
+Published versions are available on [PyPI](https://pypi.org/project/persistable-clustering/).
 
 
 ## Documentation and support
@@ -77,11 +82,9 @@ You can run the tests by running the following commands from the root directory 
 If a test fails, please [report a bug](https://github.com/LuisScoccola/persistable/issues/new), trying to include as much information as possible, including your system's information, warnings, logs, screenshots, and anything else you think may be of use.
 
 ```bash
-pip install pytest playwright pytest-playwright
-python -m playwright install --with-deps
-pip install -r requirements.txt
-python -m setup build_ext --inplace
-pytest .
+python -m pip install -e '.[interactive,test]'
+python -m playwright install --with-deps chromium
+python -m pytest
 ```
 
 
