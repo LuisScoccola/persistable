@@ -297,7 +297,7 @@ class PersistableInteractive:
         jupyter_height = 1000
 
         def run():
-            self._app.run_server(
+            self._app.run(
                 port=port,
                 debug=debug,
                 use_reloader=False,
@@ -1475,29 +1475,19 @@ class PersistableInteractive:
                     )
 
                 if background:
-                    self._app.long_callback(
+                    self._app.callback(
                         dash_outputs,
                         dash_inputs,
-                        prevent_initial_call,
+                        prevent_initial_call=prevent_initial_call,
                         running=dash_running_outputs,
                         cancel=dash_cancel,
+                        background=True,
                     )(callback_function)
-                    # TODO: figure out why the following causes problems with joblib Parallel
-                    # Note that callback with background=True is the recommended way of running
-                    # background jobs in dash now.
-                    # self._app.callback(
-                    #    dash_outputs,
-                    #    dash_inputs,
-                    #    prevent_initial_call,
-                    #    running=dash_running_outputs,
-                    #    cancel=dash_cancel,
-                    #    background=True,
-                    # )(callback_function)
                 else:
                     self._app.callback(
                         dash_outputs,
                         dash_inputs,
-                        prevent_initial_call,
+                        prevent_initial_call=prevent_initial_call,
                     )(callback_function)
 
                 return function

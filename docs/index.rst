@@ -13,14 +13,19 @@ This is used to guide the choice of parameters that lead to the final clustering
 Installing
 ----------
 
-Make sure you are using Python 3.
-Persistable depends on the following python packages, which will be installed automatically when you install with `pip`:
-`numpy`, `scipy`, `scikit-learn`, `cython`, `plotly`, `dash`, `diskcache`, `multiprocess`, `psutil`.
-To install from pypi, simply run the following:
+From a checkout, install the core library with:
 
 .. code-block::
 
-    pip install persistable-clustering
+    python -m pip install .
+
+To use ``PersistableInteractive``, install the ``interactive`` extra instead:
+
+.. code-block::
+
+    python -m pip install '.[interactive]'
+
+Published versions are available on `PyPI <https://pypi.org/project/persistable-clustering/>`_.
 
 
 Contents

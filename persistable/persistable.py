@@ -41,6 +41,23 @@ _MANY_POINTS = 40000
 
 
 
+def _double_buffer(values):
+    if np.iscomplexobj(values) or (
+        values.dtype.kind == "O"
+        and any(isinstance(value, (complex, np.complexfloating)) for value in values.flat)
+    ):
+        return values
+    return np.ascontiguousarray(values, dtype=np.double)
+
+
+def _grid_linspace(start, stop, count):
+    return np.linspace(
+        np.asanyarray(start) * np.float64(1),
+        np.asanyarray(stop) * np.float64(1),
+        count,
+    )
+
+
 def parallel_computation(function, inputs, n_jobs, debug=False, threading=False):
     if n_jobs == 1:
         return [function(inp) for inp in inputs]
@@ -161,6 +178,12 @@ class Persistable:
 
             # compute measure for subsample
             new_measure = np.zeros(self._subsample)
+            if (
+                measure.ndim > 1
+                and measure.shape[0] == len(self._subsample_representatives)
+                and measure.size == measure.shape[0]
+            ):
+                measure = measure.ravel()
             for i, _ in enumerate(self._subsample_representatives):
                 new_measure[self._subsample_representatives[i]] += measure[i]
             measure = new_measure
@@ -423,7 +446,7 @@ class _DegreeRipsBifiltration:
             return self.connection_radius(default_percentile) * 4, maxk
 
         def pers_diag(k):
-            return self.lambda_linkage([0, k], [np.infty, k]).persistence_diagram()
+            return self.lambda_linkage([0, k], [np.inf, k]).persistence_diagram()
 
         lower_bound = 0
         upper_bound = maxk
@@ -444,17 +467,17 @@ class _DegreeRipsBifiltration:
                 lower_bound = current_k
                 if np.abs(current_k - maxk) < _TOL:
                     pd = pers_diag(lower_bound)
-                    return [np.max(pd[pd[:, 1] != np.infty][:, 1]), current_k]
+                    return [np.max(pd[pd[:, 1] != np.inf][:, 1]), current_k]
             # persistence diagram has exactly one class
             else:
                 upper_bound = current_k
 
             if np.abs(lower_bound - upper_bound) < tolerance:
                 pd = pers_diag(lower_bound)
-                return [np.max(pd[pd[:, 1] != np.infty][:, 1]), current_k]
+                return [np.max(pd[pd[:, 1] != np.inf][:, 1]), current_k]
 
     def connection_radius(self, percentiles=1):
-        hc = self.lambda_linkage([0, 0], [np.infty, 0])
+        hc = self.lambda_linkage([0, 0], [np.inf, 0])
         return np.quantile(hc.merges_heights(), percentiles)
 
     def _lambda_linkage_vertical(self, s_intercept, k_start, k_end):
@@ -484,9 +507,9 @@ class _DegreeRipsBifiltration:
 
     def _lambda_linkage_skew(self, start, end):
         def _startend_to_intercepts(start, end):
-            if end[0] == np.infty or start[1] == end[1]:
+            if end[0] == np.inf or start[1] == end[1]:
                 k_intercept = start[1]
-                s_intercept = np.infty
+                s_intercept = np.inf
             else:
                 slope = (end[1] - start[1]) / (end[0] - start[0])
                 k_intercept = -start[0] * slope + start[1]
@@ -503,7 +526,9 @@ class _DegreeRipsBifiltration:
         core_distances = np.minimum(hc_end, core_distances)
         core_distances = np.maximum(hc_start, core_distances)
 
-        single_linkage_hc = self._mpspace.generalized_single_linkage(core_distances)
+        single_linkage_hc = self._mpspace.generalized_single_linkage(
+            _double_buffer(core_distances)
+        )
 
         single_linkage_hc.clip(hc_start, hc_end)
 
@@ -550,14 +575,14 @@ class _DegreeRipsBifiltration:
             )
         starts = list(
             zip(
-                np.linspace(start1[0], start2[0], n_parameters),
-                np.linspace(start1[1], start2[1], n_parameters),
+                _grid_linspace(start1[0], start2[0], n_parameters),
+                _grid_linspace(start1[1], start2[1], n_parameters),
             )
         )
         ends = list(
             zip(
-                np.linspace(end1[0], end2[0], n_parameters),
-                np.linspace(end1[1], end2[1], n_parameters),
+                _grid_linspace(end1[0], end2[0], n_parameters),
+                _grid_linspace(end1[1], end2[1], n_parameters),
             )
         )
         startends = list(zip(starts, ends))
@@ -686,8 +711,8 @@ class _DegreeRipsBifiltration:
                 "max density threshold too large, using " + str(min_k) + " instead."
             )
 
-        ss = np.linspace(min_s, max_s, granularity)
-        ks = np.linspace(min_k, max_k, granularity)[::-1]
+        ss = _grid_linspace(min_s, max_s, granularity)
+        ks = _grid_linspace(min_k, max_k, granularity)[::-1]
         ri = self._rank_invariant(ss, ks, n_jobs=n_jobs, reduced=reduced)
         # need to cast explicitly to int64 for windows compatibility
         rdr = rank_decomposition_2d_rectangles(np.array(ri, dtype=np.int64))
@@ -737,8 +762,8 @@ class _DegreeRipsBifiltration:
                 "max density threshold too large, using " + str(min_k) + " instead."
             )
 
-        ss = np.linspace(min_s, max_s, granularity)
-        ks = np.linspace(min_k, max_k, granularity)[::-1]
+        ss = _grid_linspace(min_s, max_s, granularity)
+        ks = _grid_linspace(min_k, max_k, granularity)[::-1]
         hf = self._hilbert_function(ss, ks, reduced=reduced, n_jobs=n_jobs)
         return ss, ks, hf, signed_betti(hf)
 
@@ -852,7 +877,7 @@ class _MetricSpace:
             ].transpose()
         self._fitted_nn = True
 
-        self._nn_indices = np.array(neighbors, dtype=np.int_)
+        self._nn_indices = np.array(neighbors, dtype=np.intp)
         self._nn_distance = np.array(_nn_distance)
 
     ####def distance(self, i,j):
@@ -996,7 +1021,7 @@ class _MetricSpace:
         _, subsample_indices, subsample_representatives = np.unique(
             W, axis=0, return_index=True, return_inverse=True
         )
-        return subsample_indices, subsample_representatives
+        return subsample_indices, subsample_representatives.ravel()
 
 
 # TODO:
@@ -1375,7 +1400,8 @@ class _HierarchicalClustering:
                     else:
                         # then merge them
                         del clusters_birth[rx]
-                        del clusters_birth[ry]
+                        if ry != rx:
+                            del clusters_birth[ry]
                         uf.merge(x, y)
                         rxy = uf.__getitem__(x)
                         clusters_birth[rxy] = min(bx, by)
@@ -1426,10 +1452,10 @@ class _HierarchicalClustering:
     def persistence_diagram(self, reduced=False, tol=_TOL):
         pd = persistence_diagram_h0(
             self._end,
-            self._heights,
+            _double_buffer(self._heights),
             # need to cast explicitly to int64 for windows compatibility
             np.array(self._merges, dtype=np.int64),
-            self._merges_heights,
+            _double_buffer(self._merges_heights),
         )
         pd = np.array(pd)
         if pd.shape[0] == 0:

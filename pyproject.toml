@@ -1,7 +1,61 @@
 [build-system]
-requires = [
-  "setuptools",
-  "wheel",
-  "cython<3",
-  "oldest-supported-numpy"
+requires = ["setuptools>=77", "Cython>=3.0.12", "numpy>=2"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "persistable-clustering"
+version = "0.5.3"
+description = "Density-based clustering for exploratory data analysis based on multi-parameter persistence"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "BSD-3-Clause"
+maintainers = [{name = "Luis Scoccola", email = "luis.scoccola@gmail.com"}]
+keywords = ["clustering", "density", "hierarchical", "persistence", "TDA"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: C",
+  "Topic :: Software Development",
+  "Topic :: Scientific/Engineering",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX",
+  "Operating System :: Unix",
+  "Operating System :: MacOS",
 ]
+dependencies = ["numpy>=2", "scipy>=1.13", "scikit-learn>=1.4.2", "joblib"]
+
+[project.urls]
+Repository = "https://github.com/LuisScoccola/persistable"
+
+[project.optional-dependencies]
+interactive = ["dash[diskcache]>=3", "plotly", "click"]
+test = ["pytest", "pytest-playwright"]
+
+[tool.setuptools.packages.find]
+include = ["persistable*"]
+namespaces = false
+
+[tool.pytest.ini_options]
+testpaths = ["persistable/test"]
+
+[tool.cibuildwheel]
+build = "cp310-* cp311-* cp312-* cp313-*"
+skip = "*-musllinux_*"
+test-command = "python -c \"from importlib.util import find_spec; from persistable import *; assert FilteredGraph and Persistable; assert find_spec('dash') is None; assert find_spec('Cython') is None\""
+
+[tool.cibuildwheel.linux]
+manylinux-x86_64-image = "manylinux2014"
+environment = { PIP_ONLY_BINARY = ":all:" }
+
+[tool.cibuildwheel.macos]
+archs = ["universal2"]
+test-skip = "*-macosx_universal2:x86_64"
+
+[tool.cibuildwheel.windows]
+archs = ["AMD64"]
